@@ -21,8 +21,16 @@ opens the detail pane: repository summary, topics, an **Open in GitHub**
 external link, a favorite toggle, and the repository's README rendered from a
 GitHub-Flavored-Markdown subset (headings, emphasis, inline and fenced code,
 links, images, lists, quotes, rules, tables). Result pages are navigated with
-the Previous / Next footer. If filters are so strict that nothing matches, the
-panel offers a one-click **Relax filters** action. When GitHub reports the
+the Previous / Next footer plus a jump-to-page box (type a number and press
+Enter; out-of-range values snap to the nearest valid page). Switching pages or
+refreshing always returns the list to its top. Leaving the panel for another
+dsh sidebar tab and coming back resumes the browsing position — the same view,
+filters, keyword, page and selected repository are restored, and
+an already-fetched page renders on the very first frame straight from cache;
+only the README translation
+switch resets to the original text. If filters are so strict that nothing
+matches, the panel offers a one-click **Relax filters** action. When GitHub
+reports the
 total as incomplete, a notice says so.
 
 ## README translation
@@ -83,7 +91,10 @@ The plugin also exposes the same operations to the agent:
 每个结果行显示 owner 头像、全名、星标、分叉、带彩色圆点的语言标记与相对更新
 时间。点击行打开右侧详情：仓库摘要、标签、“在 GitHub 打开”外链、收藏开关，以及
 按 GFM 子集渲染的 README（标题、强调、行内与围栏代码、链接、图片、列表、引用、
-分隔线、表格）。底部按钮翻页。若筛选过严导致没有结果，面板提供一键“放宽筛选”。
+分隔线、表格）。底部按钮翻页，另有跳页输入框（输入页码后回车，越界值就近取合法
+页）。切页或刷新后列表立即回到顶部。切换 dsh 左侧标签再回到本面板时，离开时的
+视图、筛选、关键词、页码与选中仓库会立即恢复，已看过的页在挂载首帧即由缓存直接
+渲染；仅 README 翻译开关会重置回原文。若筛选过严导致没有结果，面板提供一键“放宽筛选”。
 GitHub 提示结果数不完整时会显示相应说明。
 
 ## README 翻译

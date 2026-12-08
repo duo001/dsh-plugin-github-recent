@@ -105,6 +105,8 @@ window.__ModuleLoader__.load({
       translateFailed: 'Translation failed ({message}). Showing the original text.',
       translateRateLimited: 'The free translation service\'s anonymous daily quota is used up. Showing the original text.',
       cachedAt: 'Cached {time}',
+      goToPagePre: 'Go to page',
+      goToPagePost: '',
       addedLabel: 'Added',
       relNow: 'just now',
       relMinutes: '{n} min ago',
@@ -188,6 +190,8 @@ window.__ModuleLoader__.load({
       translateFailed: '翻译失败（{message}）。已显示原文。',
       translateRateLimited: '免费翻译服务的匿名每日配额已用尽，已显示原文。',
       cachedAt: '缓存于 {time}',
+      goToPagePre: '跳至第',
+      goToPagePost: '页',
       addedLabel: '收藏于',
       relNow: '刚刚',
       relMinutes: '{n} 分钟前',
@@ -242,6 +246,24 @@ window.__ModuleLoader__.load({
       while (searchCache.size > SEARCH_CACHE_MAX_ENTRIES) {
         searchCache.delete(searchCache.keys().next().value);
       }
+    };
+
+    // ---- MODULE-scope UI state snapshot (remount-safe). dsh remounts the
+    // panel when the user switches its left sidebar tabs, which would
+    // otherwise reset the list to page 1 / default filters. The factory
+    // closure keeps the last-used view, filter set, page and selected
+    // repo; every mount restores them (contract: re-entry resumes the
+    // browsing position; results still follow the 24 h cache rule, so a
+    // fresh cached page shows instantly without a forced re-fetch).
+    // The README translation switch is deliberately NOT kept here — the
+    // contract allows it to reset to the original text on re-entry.
+    const uiState = {
+      view: 'recent',
+      filters: {
+        days: '7', language: '', minStars: '20', keyword: '', sort: 'stars', order: 'desc',
+      },
+      page: 1,
+      selected: null,
     };
     const DAY_OPTIONS = [
       { value: '1', key: 'days1' },
@@ -740,14 +762,28 @@ window.__ModuleLoader__.load({
 
     function GithubRecentPage(props) {
       const t = (props && typeof props.t === 'function') ? props.t : (key) => key;
-      const [view, setView] = useState('recent');
-      const [filters, setFilters] = useState({
-        days: '7', language: '', minStars: '20', keyword: '', sort: 'stars', order: 'desc',
+      // Initial state comes from the module-scope uiState snapshot, so a
+      // remount (switching dsh sidebar tabs away and back) resumes the
+      // browsing position instead of resetting to page 1 / defaults.
+      const [view, setView] = useState(uiState.view);
+      const [filters, setFilters] = useState(uiState.filters);
+      const [page, setPage] = useState(uiState.page);
+      // Lazy init from the module-scope cache: a remount renders the
+      // last-viewed page on its FIRST frame — no skeleton flash for the
+      // one tick the effect would need. The key uses exactly the effect
+      // path's derivation (searchCacheKey over the same uiState snapshot
+      // the state initializers above read), so the lazy value and the
+      // effect can never drift apart. A miss / stale entry stays null and
+      // the effect fetches as before; forced refresh bypasses anyway.
+      const [search, setSearch] = useState(() => {
+        const cached = readSearchCache(searchCacheKey(uiState.filters, uiState.page), Date.now());
+        if (cached) {
+          return { loading: false, error: null, data: cached.data, fetchedAt: cached.fetchedAt, fromCache: true };
+        }
+        return { loading: false, error: null, data: null, fetchedAt: 0, fromCache: false };
       });
-      const [page, setPage] = useState(1);
-      const [search, setSearch] = useState({ loading: false, error: null, data: null, fetchedAt: 0, fromCache: false });
       const [favorites, setFavorites] = useState({ loading: false, error: null, items: [] });
-      const [selected, setSelected] = useState(null);
+      const [selected, setSelected] = useState(uiState.selected);
       const [detail, setDetail] = useState({ loading: false, error: null, readme: null });
       const [tokenOpen, setTokenOpen] = useState(false);
       const [tokenStatus, setTokenStatus] = useState(null);
@@ -758,11 +794,25 @@ window.__ModuleLoader__.load({
       // component state only (never storage, per contract).
       const [translateOpen, setTranslateOpen] = useState(false);
       const [translations, setTranslations] = useState({});
+      // Jump-to-page box text (component state only; intentionally not
+      // part of the remount snapshot).
+      const [jumpText, setJumpText] = useState('');
       const searchRunRef = useRef(0);
       const favRunRef = useRef(0);
       const detailRunRef = useRef(0);
       const searchTimerRef = useRef(null);
+      const listRef = useRef(null);
+      const bodyRef = useRef(null);
       const nowMs = Date.now();
+
+      // Paging / refresh must land the list at its top immediately
+      // (behavior auto, no smooth animation). In the wide layout the list
+      // column scrolls; in the stacked layout the body container scrolls.
+      // Resetting both is an idempotent no-op on the one that does not.
+      const scrollTop = () => {
+        if (listRef.current) listRef.current.scrollTop = 0;
+        if (bodyRef.current) bodyRef.current.scrollTop = 0;
+      };
 
       const favMap = useMemo(() => {
         const map = new Map();
@@ -778,6 +828,9 @@ window.__ModuleLoader__.load({
       // Enter, token save) always refetches and updates the cache.
       const doSearch = useCallback((opts) => {
         const force = !!(opts && opts.force);
+        // Every (re)search starts the list from its top: paging, jumping
+        // and refresh must never leave the viewport stranded mid-list.
+        scrollTop();
         const key = searchCacheKey(filters, page);
         if (!force) {
           const cached = readSearchCache(key, Date.now());
@@ -816,6 +869,14 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (view !== 'recent') return undefined;
+        // Fresh cached key → render on this very tick: remounts and hops
+        // to an already-viewed page show instantly with no request and no
+        // debounce delay. Uncached or stale keys keep the debounce so
+        // rapid filter edits batch into one request.
+        if (readSearchCache(searchCacheKey(filters, page), Date.now())) {
+          doSearch();
+          return undefined;
+        }
         const timer = setTimeout(doSearch, SEARCH_DEBOUNCE_MS);
         searchTimerRef.current = timer;
         return () => {
@@ -823,6 +884,17 @@ window.__ModuleLoader__.load({
           searchTimerRef.current = null;
         };
       }, [view, doSearch]);
+
+      // Write-through: snapshot the browsing position on every render so
+      // the next remount restores it (module-scope uiState). The README
+      // translation switch is deliberately NOT kept — the contract allows
+      // it to reset to the original text on re-entry.
+      useEffect(() => {
+        uiState.view = view;
+        uiState.filters = filters;
+        uiState.page = page;
+        uiState.selected = selected;
+      });
 
       // Manual refresh: always a forced re-fetch (cache bypass + update).
       const searchNow = () => {
@@ -984,6 +1056,24 @@ window.__ModuleLoader__.load({
         }
       };
 
+      // Jump-to-page: Enter submits the pager jump box. The value clamps
+      // into 1..lastPage (out-of-range snaps to the nearest legal page);
+      // an empty or non-numeric box is ignored. A jump shares the exact
+      // prev/next semantics: setPage → cache-first search, and the list
+      // column returns to its top.
+      const submitJump = () => {
+        const target = parseInt(jumpText, 10);
+        if (!Number.isFinite(target)) return;
+        const dataPage = (search.data && search.data.page) || page;
+        const dataLast = Math.max((search.data && search.data.lastPage) || 0, dataPage, 1);
+        const clamped = Math.min(Math.max(target, 1), dataLast);
+        setJumpText(String(clamped));
+        if (clamped !== page) {
+          scrollTop();
+          setPage(clamped);
+        }
+      };
+
       const relaxFilters = () => {
         setFilters((prev) => ({ ...prev, minStars: '10', days: '30' }));
         setPage(1);
@@ -1029,7 +1119,7 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'ghr-btn ghr-btn-small',
                 disabled: search.loading || dataPage <= 1,
-                onClick: () => setPage(dataPage - 1),
+                onClick: () => { scrollTop(); setPage(dataPage - 1); },
               }, t('prevPage')),
               h('span', { className: 'ghr-pager-label' },
                 t('pageLabel', { page: dataPage, lastPage: dataLast })),
@@ -1037,8 +1127,30 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'ghr-btn ghr-btn-small',
                 disabled: search.loading || dataPage >= dataLast,
-                onClick: () => setPage(dataPage + 1),
+                onClick: () => { scrollTop(); setPage(dataPage + 1); },
               }, t('nextPage')),
+              // Jump-to-page box: Enter submits; out-of-range snaps to the
+              // nearest legal page; identical paging semantics (cache
+              // first, list back to top). Wrapping <label> groups the
+              // pre/post text + input so the control stays usable when the
+              // pager wraps on narrow screens.
+              h('label', { className: 'ghr-jump' },
+                h('span', { className: 'ghr-jump-label' }, t('goToPagePre')),
+                h('input', {
+                  type: 'number',
+                  min: '1',
+                  max: String(dataLast),
+                  className: 'ghr-jump-input',
+                  value: jumpText,
+                  disabled: search.loading,
+                  onChange: (event) => setJumpText(event.target.value),
+                  onKeyDown: (event) => {
+                    if (event.key !== 'Enter') return;
+                    event.preventDefault();
+                    submitJump();
+                  },
+                }),
+                h('span', { className: 'ghr-jump-label' }, t('goToPagePost'))),
               h('span', { className: 'ghr-pager-side' },
                 search.fromCache && search.fetchedAt
                   ? h('span', { className: 'ghr-pager-cached' },
@@ -1280,10 +1392,11 @@ window.__ModuleLoader__.load({
                 onClear: clearToken,
               })
             : null),
-        h('div', { className: 'ghr-body' },
+        h('div', { className: 'ghr-body', ref: bodyRef },
           h('div', {
             className: 'ghr-list',
             'data-loading': search.loading && search.data ? 'true' : null,
+            ref: listRef,
           }, listContent),
           h('aside', { className: 'ghr-detail', 'aria-label': t('detailsLabel') }, detailContent)),
       );
@@ -1384,6 +1497,12 @@ window.__ModuleLoader__.load({
 .ghr-notice { margin: 8px 8px 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-warn-label); }
 .ghr-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 8px 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
 .ghr-pager-side { margin-left: auto; display: inline-flex; align-items: center; gap: 12px; }
+/* Jump-to-page: one inline-flex item, so the pre/input/post group never
+   splits when the pager wraps on narrow screens. */
+.ghr-jump { display: inline-flex; align-items: center; gap: 6px; }
+.ghr-jump-label { color: var(--dsw-alias-label-caption); white-space: nowrap; }
+.ghr-jump-input { box-sizing: border-box; width: 64px; height: 28px; padding: 0 8px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm, 8px); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-family: inherit; font-size: 12px; line-height: 18px; }
+.ghr-jump-input:disabled { color: var(--dsw-alias-label-tertiary); }
 .ghr-pager-cached { color: var(--dsw-alias-label-caption); }
 .ghr-detail { min-width: 0; min-height: 0; overflow-y: auto; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 16px); background: var(--dsw-alias-bg-layer-1); padding: 16px; display: flex; flex-direction: column; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
 .ghr-detail-placeholder { padding: 24px 8px; text-align: center; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
