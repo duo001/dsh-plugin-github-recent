@@ -1,3 +1,4 @@
-# Installation artifacts: contains symlinks into the local DSH checkout
-# (created at install time; recreatable, see README install notes)
-node_modules/
+# Install-time artifacts: @deepseek-ai symlinks point into the local DSH
+# checkout (recreate after a fresh clone — see README "Install").
+node_modules/*
+!node_modules/zod

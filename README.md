@@ -18,9 +18,36 @@ preview a repository with its README, and keep favorites.
 | Manifest, patch, icon, docs, vendored `zod` | `package.json`, `cordis.patch.yml`, `icon.svg`, `docs/`, `node_modules/zod` | frozen (lead) |
 
 No build step and no new npm dependencies: `index.js` is plain Node ESM;
-`zod` is vendored in this package's `node_modules/`;
-`@deepseek-ai/dsh-tools` and `@deepseek-ai/dsh-storage-domain` resolve
-from the running dsh installation at load time.
+`zod` is vendored in this package's `node_modules/` and ships with this
+repository. The two shipped packages (`@deepseek-ai/dsh-tools`,
+`@deepseek-ai/dsh-storage-domain`) stay single-instance with the running
+dsh installation through plugin-local symlinks created at install time —
+see [Install](#install).
+
+## Install
+
+From a fresh clone to a working panel:
+
+```shell
+git clone https://github.com/duo001/dsh-plugin-github-recent.git
+cd dsh-plugin-github-recent
+
+# 1) Link the two shipped packages from your running dsh installation
+#    (adjust DSH to your checkout path):
+DSH=/opt/dsh-vps/dsh/<version>
+mkdir -p node_modules/@deepseek-ai
+ln -s "$DSH/node_modules/@deepseek-ai/dsh-tools" node_modules/@deepseek-ai/
+ln -s "$DSH/node_modules/@deepseek-ai/dsh-storage-domain" node_modules/@deepseek-ai/
+
+# 2) Install as a local bundle from your DSH session: the plugin manager
+#    (Plugins page / plugin_manager install_bundle) pointed at this
+#    package's directory, then enable the entry.
+```
+
+`zod` needs no `npm install` — it is vendored and committed. Reinstalling
+an already-installed entry requires remove → install (`already-installed`
+otherwise). After a symlinked local-bundle install, `client.js` changes
+apply on browser refresh with no reinstall.
 
 ## HTTP API (host half)
 
