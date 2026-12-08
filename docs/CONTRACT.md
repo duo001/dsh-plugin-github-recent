@@ -1,0 +1,101 @@
+# github-recent bundle — build contract (authoritative)
+
+Package `@local/dsh-plugin-github-recent` v0.1.0, dir `/home/dsh/dshspace/dsh-plugin-github-recent/`.
+No build step, no TypeScript, no bundler. Host half = plain Node ESM (`index.js`); client half = browser module (`client.js`) loaded by `window.__ModuleLoader__`. React comes from the browser module table via `require('react')` inside the factory — never bundle your own React.
+
+## File ownership
+
+| File | Owner |
+|---|---|
+| `index.js`, `locale/en.json`, `locale/zh.json` | host-dev |
+| `client.js`, `icon.svg`, `docs/DETAIL.md` | client-dev |
+| `package.json`, `cordis.patch.yml`, `node_modules/`, `docs/CONTRACT.md` | lead (frozen unless a defect requires a change) |
+| `README.md` | host-dev |
+
+`package.json` + `cordis.patch.yml` are already final; do not rewrite them.
+
+## Shared UI strings
+
+Visible UI strings live inline in `client.js` (en + zh dictionaries); `locale/*.json` carries only `meta.title` / `meta.description` / `meta.detail` for the Plugins page. Do not add files beyond the ownership table without lead approval.
+
+## HTTP route contract (Host serves, browser fetches)
+
+One prefix route registered as `{ kind: 'prefix', path: '/api/gh-recent', handler }` — the handler matches `req.url` internally. Raw Node `IncomingMessage`/`ServerResponse` (see `@deepseek-ai/dsh-host-webserver` `lib/types/index.d.ts`: `WebRoute = { kind, path, handler(req, res) }`; `register` returns a disposer; register inside `apply` with `ctx.effect`).
+
+**Admission (anti cross-site):** every request must carry header `x-gh-recent: dsh`, else respond `403 {"ok":false,"error":{"code":"forbidden","message":"..."}}`. Answer `OPTIONS` with 405 (breaks CORS preflight). Parse request bodies as UTF-8 JSON, limit 64 KiB.
+
+All responses: `Content-Type: application/json; charset=utf-8`, body `{"ok":true,"data":...}` or `{"ok":false,"error":{"code":string,"message":string,"retryAfterSeconds?":number}}`.
+
+| Method+Path | Body/Query | data |
+|---|---|---|
+| GET `/api/gh-recent/health` | — | `{version:"0.1.0"}` |
+| GET `/api/gh-recent/token-status` | — | `{configured:boolean, source:string\|null, writable:boolean}` (never the value) |
+| POST `/api/gh-recent/token` | `{token:string}` (empty string = clear) | `{configured:boolean}` |
+| GET `/api/gh-recent/search` | `q` (**optional** — empty/absent = discover mode), `days` (`1\|7\|30`, default 7), `minStars` (integer 0..500, default 20), `language` (optional), `page` (1-based, clamp 1..33, default 1), `sort` (`stars\|forks\|updated`, default `stars`), `order` (`desc\|asc`, default `desc`) | `{items:[repoCard], total:number, page:number, lastPage:number, incomplete:boolean}` |
+| GET `/api/gh-recent/repo` | `full` (`owner/name`, required) | `{repo:repoCard, readme:{markdown:string\|null}}` (markdown raw, truncated to 200_000 chars; null when 404) |
+| GET `/api/gh-recent/favorites` | — | `{items:[favoriteCard]}` |
+| POST `/api/gh-recent/favorites` | `{repo:repoCard}` (idempotent upsert) | `{items:[favoriteCard]}` |
+| POST `/api/gh-recent/favorites/remove` | `{id:number}` | `{items:[favoriteCard]}` |
+| POST `/api/gh-recent/translate` | `{text:string}` (non-empty after trim, ≤ 12_000 chars, else `bad-request`) | `{text:string}` — best-effort machine translation to zh-CN (see provider bullet below) |
+
+`repoCard = { id:number, fullName:string, description:string|null, stars:number, forks:number, language:string|null, pushedAt:string|null, htmlUrl:string, avatarUrl:string|null, topics:string[] }`
+`favoriteCard = repoCard & { addedAt:string }`
+
+Error codes: `bad-request`, `not-found`, `forbidden`, `rate-limited` (GitHub 403 with `x-ratelimit-remaining: 0` → include `retryAfterSeconds` from `x-ratelimit-reset`), `network` (fetch reject/timeout), `upstream` (other non-2xx; include status in message), `storage` (domain errors).
+
+## Host half (`index.js`) — verified facts
+
+- Export form: `export function apply(ctx, config)` + `export const inject = [...]` (no `Config` in v0.1.0 — token goes to credentials, not config). Register everything inside `apply`, return cleanup disposers (`ctx.effect(fn)` returns a disposer; route/`commands`/`tools` registrations also return disposers — dispose all).
+- `inject`: `['webServer', 'credentials', 'storageDomain', 'commands', 'tools']` — all exist in this profile's host runtime (verified by inspection).
+- GitHub API: plain `fetch` (Node 22 native). Endpoints: `GET https://api.github.com/search/repositories?q=&page=&per_page=30&sort=&order=`, `GET https://api.github.com/repos/{full}`, `GET https://api.github.com/repos/{full}/readme` with header `Accept: application/vnd.github.raw+json`. Send `Accept: application/vnd.github+json`, optional `Authorization: Bearer <token>` when a token record exists. 15 s abort timeout per call.
+- Search query builder (discover-first): GitHub `q` = `created:>YYYY-MM-DD stars:>{minStars} fork:false` (append ` language:{language}` when given; prefix `{q} ` when a keyword is present). Date = today minus `days`, UTC ISO date. Empty `q` is valid and must NOT return bad-request; invalid `days`/`minStars` values do.
+- Translation provider (lead-verified probe 2026-12-08): `GET https://api.mymemory.translated.net/get?q=<urlencoded seg>&langpair=en|zh-CN` — keyless, confirmed working from this host ("Deploy the server with Docker Compose" → "使用 Docker Compose 部署服务器"). REJECTED providers, do not add: Google `translate.googleapis.com/...client=gtx` answers HTTP 429 from this VPS; Microsoft keyless endpoints are dead (edge.microsoft.com/translate/auth → 404) and Azure Translator needs a key. Implementation: extract fenced code blocks (``` lines) and pass them through UNtranslated; chunk the remaining prose at paragraph/sentence boundaries into segments ≤ 380 chars (max ~40 segments); fetch with concurrency 4, 12 s timeout per chunk, 45 s overall cap; reassemble with original separators. Response JSON: `responseData.translatedText` + `responseStatus` + `quotaFinished` — when `translatedText` starts with `MYMEMORY WARNING` or `responseStatus` is not 200 → `rate-limited` (quota) / `upstream`. No Authorization, no token involvement, en→zh-CN only (document that non-English READMEs may translate poorly). Cache by input-text key 600 s, cap ~100 entries. Keep the provider behind one small adapter function so a future swap is local.
+- Cache (in-memory, per-plugin-lifetime): search 600 s in discover mode (no `q`), 60 s with a keyword, repo 300 s, readme 600 s; dedup identical inflight calls by cache key; cap the cache at ~200 entries (drop oldest). NEVER cache favorites (storage is source of truth).
+- Token storage: `ctx.credentials.modifyRecord(key, mutate)` — read `@deepseek-ai/dsh-credentials/README.md` (records section) for the exact record-key format and mutation semantics, and `src/` or `lib/types` if the README leaves ambiguity. The record value stores the raw PAT. `token-status` uses the describe/readRecord path that never returns the value. If the record API differs from this sketch, adapt `index.js` and update this section of CONTRACT.md via the lead — the route contract above stays fixed.
+- Favorites storage: `ctx.storageDomain.open(spec)` with `defineDomain({ name:'github_recent', version:1, tables:{ favorites: domainTable(favoriteSchema) } })` (underscore, NOT hyphen — `UNIT_NAME_RE = /^[a-z][a-z0-9_]*$/` in `@deepseek-ai/dsh-storage/src/backend.ts:10` rejects hyphens and `defineDomain` throws at module load; verified by lead) from `@deepseek-ai/dsh-storage-domain` (ESM import — package is resolvable at runtime because profile bundles resolve from the dsh installation; `zod` is vendored in this package's `node_modules/`). `favoriteSchema` = zod object over favoriteCard (all fields required except description/language/pushedAt/avatarUrl/topics nullable with defaults). Use `domain.table('favorites').put(id, card)`, `.get(id)`, `.delete(id)`, and a way to list all (see `lib/types/domain.d.ts`; if there is no list API, keep an index record in a second table `index` or read keys from... check the type file — do not guess). Keep the handle in `apply`, `domain.close()` in cleanup.
+- Tools (same service functions the routes call — one operation, two callers):
+  - `gh_recent_search(query?: string, page?: number, sort?: 'stars'|'forks'|'updated', order?: 'desc'|'asc', language?: string, days?: number, minStars?: number)` → discover-first, same service function + defaults as the route (empty/absent query = discover: days=7, minStars=20, sort=stars, order=desc); tool result text: total + up to 30 lines `owner/name ★stars — description (language, pushed YYYY-MM-DD)` + `page x/y` hint.
+  - `gh_recent_read(repo: "owner/name")` → repo summary lines + README markdown truncated to 8000 chars.
+  - Definition shape: read `@deepseek-ai/dsh-tools/README.md` AND a real usage example in `@deepseek-ai/dsh-experimental-tool-worktree/src/` (`ctx.tools.register(definition, options)`). Follow the DSH tool schema DSL exactly as the example does. Do not invent a DSL.
+- Commands: `ctx.commands.register({ name, description, input:{hint}, handler })` — `@deepseek-ai/dsh-commands/README.md`. Register `gh-recent-search` (hint `[keyword]`, empty rawInput = discover mode) and `gh-recent-read` (hint `<owner/name>`); handler returns `{kind:'success'|'error', text}`; set `recordInput` default. Both call the same service functions as tools.
+- Locale files: `locale/en.json` + `locale/zh.json`, shape `{ "meta": { "title": "...", "description": "...", "detail": "docs/DETAIL.md" } }`. English sentence case. Title: "GitHub recent projects" (en) / "GitHub 项目浏览" (zh) — adjust wording if you have better copy, keep meaning.
+
+## Client half (`client.js`) — verified facts
+
+- Exact module shape (from the official template):
+  ```js
+  window.__ModuleLoader__.load({
+    id: '@local/dsh-plugin-github-recent',
+    factory(require) {
+      const React = require('react');
+      // ...components...
+      return {
+        inject: ['slots', 'locale'],
+        apply(ctx) { /* ctx.slots.inject(...); return cleanup */ },
+      };
+    },
+  });
+  ```
+- Slots (verified via `cordis_inspect_query` Client `Slots.listSubTree`):
+  - Sidebar icon: `ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name:'sidebar.panellist', id:'github-recent', order:60, label:<localized thunk> }, (ownerProps) => <svg/>))`. ownerProps = `{ size:number, active:boolean }` — draw an original square icon (do NOT draw the GitHub octocat/logo: trademark); a simple repo/book glyph is fine.
+  - Main panel: `ctx.slots.inject('main', () => ctx.slots.register({ name:'main', key:'github-recent' }, GitHubRecentPage))`. Standard slot props include `useResource`, `usePanelInfo`, `useSessions`, etc. — root-scope panel gets no Session binding; do not rely on session props.
+- The client plugin's `apply` returns its cleanup. Register styles/timers inside `apply` (or component effects), never at factory top level.
+- Locale: read `@deepseek-ai/dsh-client-locale/README.md` + `src/` for the exact `register`/`bind` usage; route ALL visible strings through it (zh + en dictionaries). Fallback to en for missing locales.
+- Theme: style with `--dsw-alias-*` tokens only (corrected — the family in `dsh-client-ui-theme/src/styles/design-platform.css` is `--dsw-alias-*`, ~190+ tokens, and `practices.md:34` says the same; there is no `--dsh-alias-*` family. Radius tokens `--dsw-radius-xs..panel` with literal fallbacks are allowed. Query Client `Theme.listTokens` via `cordis_inspect_query` if a Client page is connected; else use installed source files as authority; copy spacing/type scale from the Plugin Manager page patterns — see `@deepseek-ai/dsh-client-ui-plugin-manager/src/` for markup/CSS patterns you may COPY (rename classes under `ghr-` prefix); never `import` that package.
+- Rendering rules (practices.md): React components only, no iframe, no DOM writes outside your component subtree, no appending to document.body, one `<style>` node rendered as a React element (unmount removes it). CSS classes prefixed `ghr-`. Light/dark via alias tokens only — the panel must follow the app theme automatically.
+- README rendering: hand-written GFM-subset renderer, **escape all HTML first**, then support: headings, bold/italic/strikethrough, inline code, fenced code blocks, links (render as `<a target="_blank" rel="noreferrer">`), images (render `src` as-is; GitHub raw URLs work), unordered/ordered lists (one nesting level), blockquotes, `---` hr, tables optional. Everything untrusted — no `dangerouslySetInnerHTML` with un-escaped content. Render via React (`dangerouslySetInnerHTML` after your own escaping is acceptable; document why it is safe in a code comment).
+- Fetch helper: same-origin `fetch(path, { headers: { 'x-gh-recent': 'dsh' } })`, JSON decode, surface `{ok:false,error}` codes as localized banner text with retry where sensible.
+- Page layout (single main panel `github-recent`):
+  1. Header — filters first (discover experience, no keyword required): time range select (last 1 d / 7 d / 30 d, default 7 d), language select (few common presets + "All"), min stars select (0 / 10 / 20 / 50 / 100, default 20), then a SECONDARY optional keyword input (placeholder explicitly marks it optional), sort selector (stars default / forks / updated), order toggle (desc default), refresh button; token settings button (gear) opening an inline settings area/modal: token status line + password input + save/clear buttons calling `/token` routes; never display the stored value.
+  2. Two views switched by tabs: Recent projects (discover/search results) / My favorites. Favorites tab lists favoriteCards with remove buttons and opens the same detail pane.
+  3. List column: repo rows (avatar, `owner/name`, ★count, language with colored dot, 2-line description clamp, relative updated time). Pagination footer: prev/next + `page n / lastPage` + total count.
+  4. Detail pane (right side or expandable, your layout call — keep it usable at 1000 px width): selected repo summary + "Open in GitHub" external link + favorite toggle + README rendered (scrollable) + a **translate toggle**: button offers 原文/中文 switch; when ON the client POSTs the README markdown to `/translate` (client truncates to 12_000 chars first and shows a localized note when truncation happened), renders the returned markdown through the SAME GFM renderer; per-repo translated state cached in component state (not storage); translating shows a spinner; failure shows a localized best-effort note (rate-limited = anonymous quota exhausted) and keeps the original text. en→zh-CN only; non-English READMEs may translate poorly — DETAIL.md says so.
+  5. States: loading (skeleton/spinner), error banner (localized, with code), no-results (when filters are strict offer a "relax filters" quick action, e.g. reset minStars to 10 / widen days), README-missing note. Refresh policy (user ruling m00445): results live in a MODULE-scope cache (survives panel remounts within one page session, keyed by full filter set incl. keyword/page). On panel entry: show cached results for the current filter set INSTANTLY; auto-fetch only when that key is uncached or its fetchedAt is older than 24 h — at most one automatic refresh per day, everything else is the manual refresh button (which always forces a re-fetch). Changing any filter still fetches normally (~300 ms debounce); pressing Enter skips both the debounce and the cache and forces a re-fetch immediately. There is no required-keyword empty state.
+  6. Scrolling (user defect m00445: "页面太长，内容无法滚动"): the panel root fills the slot and must NEVER let the whole page overflow. Header stays fixed; the list column and the detail pane each get their own `overflow-y: auto` region with independent scrollbars. Verify the layout holds with 100 rows and a 12_000-char rendered README at ~1400 px viewport height.
+- `docs/DETAIL.md`: bilingual (en then zh) — what the panel does, how to set the token, favorites behavior, rate-limit notes, what the tools/commands do. State only implemented behavior.
+
+## Non-negotiables
+
+- No new npm dependencies. No TypeScript. No JSX (plain `React.createElement`). No CDN. No `import` of any `@deepseek-ai/*` client package inside `client.js` (host half MAY import `@deepseek-ai/dsh-storage-domain` — it resolves from the dsh installation).
+- `node --check index.js` and a `node --check client.js` equivalent (e.g. `node --input-type=module --check` on the file content) must pass before you report done.
+- Escalate any API mismatch (a fact above turns out wrong in source) to the lead via team_report + a message instead of improvising around the contract.

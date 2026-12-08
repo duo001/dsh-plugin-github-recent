@@ -1,0 +1,4 @@
+- insert:
+    - id: github-recent
+      name: '@local/dsh-plugin-github-recent'
+      config: {}

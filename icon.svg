@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Open book with a star: recently created GitHub repositories">
+  <!-- Original artwork: an open book with a star badge. Not the GitHub
+       octocat or any GitHub brand mark. No scripts, styles, or animation. -->
+  <path d="M64 40 C54 30 38 27 22 31 L22 96 C38 92 54 94 64 104 Z" fill="#5A6472"/>
+  <path d="M64 40 C74 30 90 27 106 31 L106 96 C90 92 74 94 64 104 Z" fill="#7A8592"/>
+  <path d="M64 40 L64 104" stroke="#49525E" stroke-width="3" stroke-linecap="round" fill="none"/>
+  <path d="M100 7 L103.4 15.3 L112.4 16 L105.5 21.8 L107.6 30.5 L100 25.8 L92.4 30.5 L94.5 21.8 L87.6 16 L96.6 15.3 Z" fill="#F0B429"/>
+</svg>

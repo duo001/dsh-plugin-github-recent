@@ -1,0 +1,3 @@
+# Installation artifacts: contains symlinks into the local DSH checkout
+# (created at install time; recreatable, see README install notes)
+node_modules/
