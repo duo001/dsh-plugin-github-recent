@@ -3,7 +3,15 @@
 GitHub repository browsing as a main panel, backed by host-side routes,
 model tools, and slash commands. Browse repositories created in the last
 1/7/30 days (optionally filtered by keyword, language, and star floor),
-preview a repository with its README, and keep favorites.
+preview a repository with its README, and keep favorites. Past GitHub's
+1,000-per-query search window (page 33), a "browse by time" mode extends
+the list with hour-aligned rolling windows (4 h pieces for the 1-day
+range, 24 h otherwise), newest first: pick any window from an explicit
+local time-range selector, split windows that still exceed the 33-page
+cap into newer/older halves down to quarter-hour depth, and jump back to
+the top list at the page you left. A pinned server-side hour anchor
+keeps every window on one stable grid, with a one-click update to the
+latest hour.
 
 - Build contract: `docs/CONTRACT.md` (authoritative).
 - Panel guide: `docs/DETAIL.md` (bilingual).
@@ -65,7 +73,7 @@ Base path `/api/gh-recent`, served by the host web server.
 | `/health` | GET | `{ version }` |
 | `/token-status` | GET | `{ configured, source, writable }` |
 | `/token` | POST | body `{ token }` — empty string clears; data `{ configured }` |
-| `/search` | GET | `{ items, total, page, lastPage, incomplete }` (repoCards) |
+| `/search` | GET | filters (see below); repoCards. Non-slice data adds `sliceable`/`sliceCount`; slice mode swaps in window keys (`sliceIndex`, `sliceAnchor`, `sliceStart`/`sliceEnd`, `truncated`, …). Exact shapes: [docs/CONTRACT.md](docs/CONTRACT.md) (authoritative) |
 | `/repo` | GET | query `full` = `owner/name`; data `{ repo, readme: { markdown } }` |
 | `/favorites` | GET | `{ items }` (favoriteCards, newest first) |
 | `/favorites` | POST | body `{ repo: repoCard }`; data `{ items }` |
@@ -88,6 +96,14 @@ query limit is enforced. 30 repositories per page; `lastPage` is
 `ceil(total/30)` capped at 33 — GitHub's search only serves the first
 1 000 results, so with 30 per page, page 34 and beyond would answer 422;
 `page` is clamped into that same window.
+
+The same route also serves a **slice mode** for browsing past that
+window: `slice` (window index) + `slicePage`, optionally refined by
+`sliceAnchor` (a pinned UTC hour), `sliceDepth`/`slicePart` (recursive
+halving of an over-limit window). Those parameters, their validation,
+and both response shapes (non-slice and slice) are specified
+authoritatively in [docs/CONTRACT.md](docs/CONTRACT.md) — this section
+intentionally does not duplicate them.
 
 ### Errors
 
@@ -180,6 +196,21 @@ install): resolve `@deepseek-ai/*` bare imports against
 is `["webServer","credentials","storageDomain","commands","tools"]`.
 Loading the module has no top-level side effects beyond pure schema
 construction; the domain spec name is validated eagerly at load.
+
+## Host lifecycle
+
+`apply` registers transactionally: the web route lands first (a duplicate
+prefix route aborts the whole apply before anything else registers), then
+tools, then commands; only then does the storage domain open. Any registration
+failure runs the cleanup immediately and rethrows, so a half-activated instance
+leaves nothing behind. On success the cleanup is bound to the plugin fiber via
+`ctx.effect` (disposers documented to run in reverse order when the fiber
+unloads — `@deepseek-ai/cordis/src/fiber.ts`) *and* returned to the caller;
+it is single-shot and also clears the HTTP/translation caches and closes the
+domain, so a live instance and a replacement can never double-release. HMR
+consequently cannot strand a half-registered instance; note the production
+incident this guards against was the *opposite* half — the old fiber's teardown
+never ran, so its route stayed bound and the next apply collided with it.
 
 ## Version
 

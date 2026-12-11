@@ -34,6 +34,13 @@ const README_TOOL_MAX_CHARS = 8_000
 const PER_PAGE = 30
 // GitHub search only serves the first 1 000 results; with per_page 30, page 34+ answers 422.
 const SEARCH_PAGE_MAX = 33
+/** Slice-mode browseable cap: 33 pages × 30 items. Piece totals above it are reported as `truncated` (incomplete stays a separate upstream signal). */
+const SEARCH_BROWSEABLE_MAX = SEARCH_PAGE_MAX * PER_PAGE
+// Recursive bisection of a slice piece: depth 6 reaches 22.5 min segments (24 h piece) / 3.75 min (days=1 piece).
+const SLICE_DEPTH_MAX = 6
+/** Explicit slice anchors: full UTC hours only (`YYYY-MM-DDTHH:00:00Z`), never future, at most 48 h in the past. */
+const SLICE_ANCHOR_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:00:00Z$/
+const SLICE_ANCHOR_MAX_AGE_MS = 48 * 3_600_000
 const SEARCH_TTL_DISCOVER_S = 600
 const SEARCH_TTL_KEYWORD_S = 60
 const REPO_TTL_S = 300
@@ -108,7 +115,7 @@ function normalizeFullName(input) {
  * the command. Empty/absent keyword is valid (discover mode); invalid
  * days/minStars/sort/order values are rejected; page clamps to 1..33 (GitHub search window).
  */
-function normalizeSearchOptions({ keyword, days, minStars, language, page, sort, order }) {
+function normalizeSearchOptions({ keyword, days, minStars, language, page, sort, order, slice, slicePage, sliceAnchor, sliceDepth, slicePart }) {
   const problems = []
   let kw = ''
   if (keyword !== undefined && keyword !== null) {
@@ -139,6 +146,67 @@ function normalizeSearchOptions({ keyword, days, minStars, language, page, sort,
       }
     }
   }
+  // Slice mode (deep pagination): entered only by passing `slice`; `slicePage` defaults to 1.
+  // `sliceAnchor` pins the window end (full UTC hour, default = current hour), `sliceDepth`/
+  // `slicePart` recursively bisect the chosen piece (part 0 = newest segment).
+  const sliceGiven = slice !== undefined && slice !== null && slice !== ''
+  const slicePageGiven = slicePage !== undefined && slicePage !== null && slicePage !== ''
+  const sliceAnchorGiven = sliceAnchor !== undefined && sliceAnchor !== null && sliceAnchor !== ''
+  const sliceDepthGiven = sliceDepth !== undefined && sliceDepth !== null && sliceDepth !== ''
+  const slicePartGiven = slicePart !== undefined && slicePart !== null && slicePart !== ''
+  let sliceNumber = null
+  let slicePageNumber = 1
+  let sliceAnchorMs = null
+  let sliceDepthNumber = 0
+  let slicePartNumber = 0
+  if (sliceGiven) {
+    const max = sliceCountForDays(dayCount)
+    const n = Number(slice)
+    if (!Number.isInteger(n)) problems.push('slice must be an integer')
+    else if (n < 1 || n > max) problems.push(`slice must be an integer between 1 and ${max}`)
+    else sliceNumber = n
+    const p = slicePageGiven ? Number(slicePage) : 1
+    if (!Number.isInteger(p)) problems.push('slicePage must be an integer')
+    else if (p < 1 || p > SEARCH_PAGE_MAX) problems.push(`slicePage must be an integer between 1 and ${SEARCH_PAGE_MAX}`)
+    else slicePageNumber = p
+    if (sliceAnchorGiven) {
+      if (typeof sliceAnchor !== 'string' || !SLICE_ANCHOR_PATTERN.test(sliceAnchor)) {
+        problems.push('sliceAnchor must be a UTC hour in YYYY-MM-DDTHH:00:00Z form')
+      } else {
+        const parsed = Date.parse(sliceAnchor)
+        if (Number.isNaN(parsed) || isoSeconds(parsed) !== sliceAnchor) {
+          problems.push('sliceAnchor must be a real UTC hour in YYYY-MM-DDTHH:00:00Z form')
+        } else {
+          const hourNow = Math.floor(Date.now() / 3_600_000) * 3_600_000
+          if (parsed > hourNow) problems.push('sliceAnchor must not be in the future')
+          else if (parsed < hourNow - SLICE_ANCHOR_MAX_AGE_MS) {
+            problems.push(`sliceAnchor must be within the past 48 hours (earliest allowed ${isoSeconds(hourNow - SLICE_ANCHOR_MAX_AGE_MS)})`)
+          } else sliceAnchorMs = parsed
+        }
+      }
+    }
+    if (sliceDepthGiven) {
+      const d = Number(sliceDepth)
+      if (!Number.isInteger(d)) problems.push('sliceDepth must be an integer')
+      else if (d < 0 || d > SLICE_DEPTH_MAX) problems.push(`sliceDepth must be an integer between 0 and ${SLICE_DEPTH_MAX}`)
+      else sliceDepthNumber = d
+    }
+    if (slicePartGiven) {
+      const part = Number(slicePart)
+      const maxPart = 2 ** sliceDepthNumber - 1
+      if (!Number.isInteger(part)) problems.push('slicePart must be an integer')
+      else if (part < 0 || part > maxPart) problems.push(`slicePart must be an integer between 0 and ${maxPart} (sliceDepth ${sliceDepthNumber})`)
+      else slicePartNumber = part
+    }
+    if (page !== undefined && page !== null && page !== '') {
+      problems.push('page and slice cannot be combined (use slicePage inside slice mode)')
+    }
+  } else {
+    if (slicePageGiven) problems.push('slicePage requires slice')
+    if (sliceAnchorGiven) problems.push('sliceAnchor requires slice')
+    if (sliceDepthGiven) problems.push('sliceDepth requires slice')
+    if (slicePartGiven) problems.push('slicePart requires slice')
+  }
   let pageNumber = 1
   if (page !== undefined && page !== null && page !== '') {
     pageNumber = Number(page)
@@ -156,7 +224,18 @@ function normalizeSearchOptions({ keyword, days, minStars, language, page, sort,
     else orderKey = order
   }
   if (problems.length > 0) throw new ServiceError('bad-request', problems.join('; '))
-  return { keyword: kw, days: dayCount, minStars: stars, language: lang, page: pageNumber, sort: sortKey, order: orderKey }
+  return { keyword: kw, days: dayCount, minStars: stars, language: lang, page: pageNumber, sort: sortKey, order: orderKey, slice: sliceNumber, slicePage: slicePageNumber, sliceAnchor: sliceAnchorMs, sliceDepth: sliceDepthNumber, slicePart: slicePartNumber }
+}
+
+/** Shared filter suffix: `created:<qualifier> stars:>N fork:false [+ language:X] [+ keyword prefix]`. */
+function appendSearchFilters(createdQualifier, { keyword, minStars, language }) {
+  let q = `${createdQualifier} stars:>${minStars} fork:false`
+  if (language !== '') q += ` language:${language}`
+  if (keyword !== '') q = `${keyword} ${q}`
+  if (q.length > GITHUB_QUERY_MAX_CHARS) {
+    throw new ServiceError('bad-request', `search query is too long (GitHub allows at most ${GITHUB_QUERY_MAX_CHARS} characters)`)
+  }
+  return q
 }
 
 /**
@@ -164,15 +243,61 @@ function normalizeSearchOptions({ keyword, days, minStars, language, page, sort,
  * plus ` language:X` when given, with the keyword prefixed when present.
  * Date = today minus `days`, UTC ISO date.
  */
-function buildSearchQuery({ keyword, days, minStars, language }) {
-  const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
-  let q = `created:>${since} stars:>${minStars} fork:false`
-  if (language !== '') q += ` language:${language}`
-  if (keyword !== '') q = `${keyword} ${q}`
-  if (q.length > GITHUB_QUERY_MAX_CHARS) {
-    throw new ServiceError('bad-request', `search query is too long (GitHub allows at most ${GITHUB_QUERY_MAX_CHARS} characters)`)
-  }
-  return q
+function buildSearchQuery(options) {
+  const since = new Date(Date.now() - options.days * 86_400_000).toISOString().slice(0, 10)
+  return appendSearchFilters(`created:>${since}`, options)
+}
+
+// -------------------------------------------------------------- day slices (deep pagination past the 1000-result window)
+/** Slice count for a window: days=1 drills into 6 four-hour pieces, larger windows into one piece per day. */
+function sliceCountForDays(days) {
+  return days === 1 ? 6 : days
+}
+
+/** ISO timestamp with millisecond precision stripped — the shape GitHub's `created:A..B` qualifier and the panel labels share. */
+function isoSeconds(ms) {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
+
+/**
+ * Slice geometry. The window's last `days` days are split into equal pieces,
+ * NEWEST FIRST: piece k (1-based) = [anchor − k×span, anchor − (k−1)×span].
+ * The anchor defaults to the current hour floored, so piece boundaries (and
+ * therefore cache keys) stay stable within an hour instead of drifting per
+ * request; an explicit `sliceAnchor` pins it for session-stable pagination.
+ */
+function sliceBoundsFor(days, sliceIndex, anchorMs) {
+  const anchor = anchorMs ?? Math.floor(Date.now() / 3_600_000) * 3_600_000
+  const spanMs = days === 1 ? 4 * 3_600_000 : 86_400_000
+  const pieceStartMs = anchor - sliceIndex * spanMs
+  const pieceEndMs = anchor - (sliceIndex - 1) * spanMs
+  return { anchorMs: anchor, pieceStartMs, pieceEndMs }
+}
+
+/**
+ * Recursive bisection of a piece: `sliceDepth` d splits [pieceStartMs, pieceEndMs)
+ * into 2^d equal segments, `slicePart` p (0-based, NEWEST FIRST) picks one:
+ * segment = [pieceEndMs − (p+1)×span, pieceEndMs − p×span].
+ */
+function segmentBoundsFor(pieceStartMs, pieceEndMs, depth, part) {
+  const segmentSpanMs = (pieceEndMs - pieceStartMs) / 2 ** depth
+  const segmentEndMs = pieceEndMs - part * segmentSpanMs
+  return { segmentStartMs: segmentEndMs - segmentSpanMs, segmentEndMs }
+}
+
+/**
+ * GitHub's `created:A..B` qualifier is inclusive on BOTH ends (verified live:
+ * `created:T..T` matches a repo created exactly at T), so adjacent segments
+ * would double-count a repo created on the shared boundary. Upstream queries
+ * therefore end 1 s short; response `sliceEnd` stays the logical half-open end.
+ */
+function inclusiveEndIso(endMs) {
+  return isoSeconds(endMs - 1_000)
+}
+
+/** Slice-mode GitHub search query: same filters, `created:START..END` restricted to one segment (END already seam-exclusive). */
+function buildSliceQuery(options, startIso, upstreamEndIso) {
+  return appendSearchFilters(`created:${startIso}..${upstreamEndIso}`, options)
 }
 
 /** Map one GitHub repository object onto the route-contract repoCard. */
@@ -670,9 +795,44 @@ export function apply(ctx) {
   /** One operation, many callers: route, tool, command. */
   async function searchRepositories(rawOptions) {
     const options = normalizeSearchOptions(rawOptions ?? {})
+    const ttl = options.keyword === '' ? SEARCH_TTL_DISCOVER_S : SEARCH_TTL_KEYWORD_S
+    if (options.slice !== null) {
+      // Slice mode: exactly one upstream query per request; boundaries come from the
+      // explicit or current-hour anchor, then the piece may be bisected by depth/part.
+      const { anchorMs, pieceStartMs, pieceEndMs } = sliceBoundsFor(options.days, options.slice, options.sliceAnchor)
+      const anchorIso = isoSeconds(anchorMs)
+      const { segmentStartMs, segmentEndMs } = segmentBoundsFor(pieceStartMs, pieceEndMs, options.sliceDepth, options.slicePart)
+      const startIso = isoSeconds(segmentStartMs)
+      const endIso = isoSeconds(segmentEndMs)
+      const cacheKey = ['search', options.keyword, options.days, options.minStars, options.language, 'slice', options.slice, options.sliceDepth, options.slicePart, options.slicePage, options.sort, options.order, anchorIso].join('|')
+      return await cached(httpCache, cacheKey, ttl, async () => {
+        const params = new URLSearchParams({
+          q: buildSliceQuery(options, startIso, inclusiveEndIso(segmentEndMs)),
+          page: String(options.slicePage),
+          per_page: String(PER_PAGE),
+          sort: options.sort,
+          order: options.order,
+        })
+        const data = await ghJson(`/search/repositories?${params}`)
+        const total = typeof data.total_count === 'number' ? data.total_count : 0
+        return {
+          items: Array.isArray(data.items) ? data.items.map(mapRepoCard) : [],
+          total,
+          lastPage: Math.max(1, Math.min(SEARCH_PAGE_MAX, Math.ceil(total / PER_PAGE))),
+          incomplete: data.incomplete_results === true,
+          truncated: total > SEARCH_BROWSEABLE_MAX,
+          sliceIndex: options.slice,
+          sliceCount: sliceCountForDays(options.days),
+          sliceAnchor: anchorIso,
+          sliceDepth: options.sliceDepth,
+          slicePart: options.slicePart,
+          sliceStart: startIso,
+          sliceEnd: endIso,
+        }
+      })
+    }
     const query = buildSearchQuery(options)
     const cacheKey = ['search', options.keyword, options.days, options.minStars, options.language, options.page, options.sort, options.order].join('|')
-    const ttl = options.keyword === '' ? SEARCH_TTL_DISCOVER_S : SEARCH_TTL_KEYWORD_S
     return await cached(httpCache, cacheKey, ttl, async () => {
       const params = new URLSearchParams({
         q: query,
@@ -689,6 +849,8 @@ export function apply(ctx) {
         page: options.page,
         lastPage: Math.max(1, Math.min(SEARCH_PAGE_MAX, Math.ceil(total / PER_PAGE))),
         incomplete: data.incomplete_results === true,
+        sliceable: true,
+        sliceCount: sliceCountForDays(options.days),
       }
     })
   }
@@ -720,9 +882,18 @@ export function apply(ctx) {
   }
 
   // -------------------------------------------------------------- favorites storage
-  /** Opened in the background so a broken backend degrades favorites only, not the whole plugin. */
-  const domainOpen = Promise.resolve(ctx.storageDomain.open(favoritesDomainSpec))
-  domainOpen.catch(() => {}) // failures surface per request as storage errors
+  /**
+   * Storage-domain open promise. The registration block assigns it only after
+   * every registration landed, so an apply that fails (for example a duplicate
+   * route while dsh-hmr is replacing this plugin) never opens a domain handle;
+   * the open itself stays in the background so a broken backend degrades
+   * favorites only, not the whole plugin.
+   */
+  let domainOpen = null
+  const openDomain = () => {
+    domainOpen = Promise.resolve(ctx.storageDomain.open(favoritesDomainSpec))
+    domainOpen.catch(() => {}) // failures surface per request as storage errors
+  }
 
   async function favoritesTable() {
     try {
@@ -878,6 +1049,11 @@ export function apply(ctx) {
           minStars: query.get('minStars'),
           language: query.get('language') ?? undefined,
           page: query.get('page'),
+          slice: query.get('slice'),
+          slicePage: query.get('slicePage'),
+          sliceAnchor: query.get('sliceAnchor'),
+          sliceDepth: query.get('sliceDepth'),
+          slicePart: query.get('slicePart'),
           sort: query.get('sort'),
           order: query.get('order'),
         })
@@ -1008,22 +1184,48 @@ export function apply(ctx) {
   }
 
   // -------------------------------------------------------------- registration + cleanup
-  const disposers = [
-    ctx.webServer.register({ kind: 'prefix', path: ROUTE_PATH, handler: handleRoute }),
-    ctx.tools.register(searchTool),
-    ctx.tools.register(readTool),
-    ctx.commands.register(searchCommand),
-    ctx.commands.register(readCommand),
-  ]
-
-  return () => {
-    for (const dispose of disposers) {
-      try { dispose() } catch { /* registration cleanup must not throw */ }
+  /**
+   * Transactional registration: the prefix route lands first, so a duplicate
+   * collision — dsh-host-webserver throws on a repeated (kind, path) because
+   * route patterns are a composition-level contract, and dsh-hmr's replacement
+   * can overlap the previous instance's teardown — aborts before any other
+   * registration; every landed registration is released when any later step
+   * throws.
+   */
+  const registered = []
+  let cleaned = false
+  /** Single-shot release, so the two binding paths below cannot double-dispose. */
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    for (let i = registered.length - 1; i >= 0; i--) {
+      try { registered[i]() } catch { /* registration cleanup must not throw */ }
     }
     httpCache.clear()
     translationCache.clear()
     inflight.clear()
-    // Close the domain whenever the background open settles.
-    void domainOpen.then((domain) => domain.close()).catch(() => {})
+    if (domainOpen !== null) void domainOpen.then((domain) => domain.close()).catch(() => {})
   }
+  try {
+    registered.push(ctx.webServer.register({ kind: 'prefix', path: ROUTE_PATH, handler: handleRoute }))
+    registered.push(ctx.tools.register(searchTool))
+    registered.push(ctx.tools.register(readTool))
+    registered.push(ctx.commands.register(searchCommand))
+    registered.push(ctx.commands.register(readCommand))
+    openDomain()
+  } catch (error) {
+    // Roll the partial registration back, then surface the failure: the Plugin
+    // Manager reports the refused reload while the previously running
+    // instance keeps what it still owns.
+    cleanup()
+    throw error
+  }
+  // Fiber lifecycle (documented in @deepseek-ai/cordis/src/fiber.ts: a
+  // disposer returned by ctx.effect "runs in reverse registration order when
+  // the owning fiber unloads"; pre-activation effects are unloaded when a
+  // failed start is reported disposed). Bind cleanup to this plugin's fiber
+  // so HMR replacement and disable both release the route even when the host
+  // does not collect apply's return value.
+  if (typeof ctx.effect === 'function') ctx.effect(() => cleanup)
+  return cleanup
 }

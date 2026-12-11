@@ -107,6 +107,25 @@ window.__ModuleLoader__.load({
       cachedAt: 'Cached {time}',
       goToPagePre: 'Go to page',
       goToPagePost: '',
+      deepDive: 'Deep dive by day »',
+      deepDiveHint: 'GitHub only exposes the first 1,000 results per query; the deep dive switches to newest-first daily slices, keeping your current sort within each slice.',
+      backToTopList: '« Back to top list',
+      sliceStatus: 'Browse by time · slice {index}/{count} ({date}) · page {page}/{lastPage} in slice',
+      sliceLoading: 'Browse by time · loading…',
+      localeId: 'en',
+      browseModeLabel: 'Browse mode',
+      modeTop: 'Hot top list',
+      modeByTime: 'Browse by time',
+      byTimeUnsupported: 'This Host version does not support time browsing yet — updating the plugin Host side enables it.',
+      slicePickLabel: 'Time window',
+      sliceOption: '{index}. {range}',
+      updateAnchor: 'Update to latest window',
+      overLimit: 'This window exceeds the 33-page browse cap; narrow the time range to see its tail.',
+      newerHalf: 'Newer half',
+      olderHalf: 'Older half',
+      backToLevel: '« Wider range',
+      maxDepth: 'The narrowest window still exceeds the cap — tighten language, stars, or keyword filters instead.',
+      sliceStatusDeep: 'Browse by time · slice {index}/{count} ({date}) · part {part}/{parts} · page {page}/{lastPage} in slice',
       addedLabel: 'Added',
       relNow: 'just now',
       relMinutes: '{n} min ago',
@@ -192,6 +211,25 @@ window.__ModuleLoader__.load({
       cachedAt: '缓存于 {time}',
       goToPagePre: '跳至第',
       goToPagePost: '页',
+      deepDive: '逐日深挖 »',
+      deepDiveHint: 'GitHub 仅暴露每查询前 1000 条；深挖改为最新优先、逐日分片，片内仍按当前排序',
+      backToTopList: '« 返回总榜',
+      sliceStatus: '按时间 · 第 {index}/{count} 片（{date}）· 片内第 {page}/{lastPage} 页',
+      sliceLoading: '按时间 · 载入中…',
+      localeId: 'zh',
+      browseModeLabel: '浏览方式',
+      modeTop: '热门总榜',
+      modeByTime: '按时间浏览',
+      byTimeUnsupported: '当前 Host 版本暂不支持按时间浏览，更新插件 Host 侧后即可启用。',
+      slicePickLabel: '时间区间',
+      sliceOption: '第 {index} 片 · {range}',
+      updateAnchor: '更新到最新时段',
+      overLimit: '该时段结果超出 33 页可翻上限，可缩小时间范围查看尾部。',
+      newerHalf: '较新一半',
+      olderHalf: '较旧一半',
+      backToLevel: '« 返回上一级范围',
+      maxDepth: '已到最窄时段仍超上限，建议改用语言/星标/关键词筛选收紧。',
+      sliceStatusDeep: '按时间 · 第 {index}/{count} 片（{date}）· 第 {part}/{parts} 段 · 片内第 {page}/{lastPage} 页',
       addedLabel: '收藏于',
       relNow: '刚刚',
       relMinutes: '{n} 分钟前',
@@ -229,10 +267,39 @@ window.__ModuleLoader__.load({
     const SEARCH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
     const SEARCH_CACHE_MAX_ENTRIES = 60;
     const searchCache = new Map();
-    const searchCacheKey = (filters, page) => [
+    // Client-side hour floor for anchor-less (pre-pin) slice requests —
+    // mirrors the host's own hour stability window, so a re-entry within
+    // the same hour is a free cache hit while a later hour re-fetches.
+    const liveHourKey = () => new Date(Math.floor(Date.now() / 3600000) * 3600000).toISOString();
+    const searchCacheKey = (filters, page, slice, depth, part, anchor) => [
+      // Leading mode segment: the top list, each main slice, each refined
+      // sub-window and each anchor grid keep disjoint cached namespaces
+      // (a cached window can never be mistaken for another mode's page).
+      slice == null
+        ? 'top'
+        : 'slice:' + slice + ':d' + (depth || 0) + ':p' + (part || 0) + '@' + (anchor || liveHourKey()),
       filters.days, filters.language, filters.minStars,
       filters.keyword.trim(), filters.sort, filters.order, String(page),
     ].join('|');
+    // Selection snapshot: the exact coordinates (filters + position) a
+    // committed payload — rows, status labels, refinement echo — was
+    // fetched under. doSearch attaches one to every result/error it
+    // commits; the render compares it against the live selection so a
+    // pending or failed transition can never show stale content from
+    // previous coordinates. Values only: object identity must not matter
+    // (the filters object is rebuilt on every edit).
+    const selSnapshot = (f, page, slice, depth, part) => ({
+      keyword: f.keyword, days: f.days, minStars: f.minStars,
+      language: f.language, sort: f.sort, order: f.order,
+      page: page, slice: slice == null ? null : slice,
+      depth: depth || 0, part: part || 0,
+    });
+    const selMatches = (sel, f, page, slice, depth, part) => sel != null
+      && sel.keyword === f.keyword && sel.days === f.days
+      && sel.minStars === f.minStars && sel.language === f.language
+      && sel.sort === f.sort && sel.order === f.order
+      && sel.page === page && sel.slice === (slice == null ? null : slice)
+      && sel.depth === (depth || 0) && sel.part === (part || 0);
     const readSearchCache = (key, nowMs) => {
       const entry = searchCache.get(key);
       if (!entry) return null;
@@ -263,6 +330,18 @@ window.__ModuleLoader__.load({
         days: '7', language: '', minStars: '20', keyword: '', sort: 'stars', order: 'desc',
       },
       page: 1,
+      // Deep-dive mode: `slice` is null on the top list and K (1-based)
+      // while browsing time window K; `page` is then the in-slice page.
+      // `backPage` remembers the top-list page «Back to top list» returns
+      // to (a cache hit — never a new request). `sliceDepth`/`slicePart`
+      // refine an over-limit window into halves (0-based, newest first);
+      // `anchor` is the host hour echoed by the first slice response —
+      // every later slice request re-sends it, pinning one stable grid.
+      slice: null,
+      backPage: 1,
+      sliceDepth: 0,
+      slicePart: 0,
+      anchor: null,
       selected: null,
     };
     const DAY_OPTIONS = [
@@ -289,6 +368,50 @@ window.__ModuleLoader__.load({
       PHP: '#4f5d95', Ruby: '#701516', Swift: '#f05138', Kotlin: '#a97bff', Dart: '#00b4ab',
       Vue: '#41b883', HTML: '#e34c26', CSS: '#563d7c', Shell: '#89e051', Lua: '#000080',
       Zig: '#ec915c',
+    };
+
+    // Time-window labels: windows are rolling hour-aligned intervals, not
+    // calendar days, so both bounds render as local date + time (24 h
+    // clock — unambiguous, no AM/PM). The second date appears only when
+    // the window crosses local midnight; the year only when it differs
+    // from the current year; seconds only when the bound is not
+    // minute-aligned (deepest refinement). The explicit bounds make the
+    // window honest — it ends at the anchor hour, never the current
+    // partial hour — and the copy pins only date bounds, never rankings.
+    // The current locale is read through the honest `localeId` marker
+    // key that both dictionaries carry.
+    const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const fmtLocalRange = (t, startIso, endIso, nowMs) => {
+      const start = new Date(startIso);
+      const end = new Date(endIso);
+      if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+        return (startIso || '') + (endIso ? ' – ' + endIso : '');
+      }
+      const two = (n) => String(n).padStart(2, '0');
+      const now = new Date(nowMs);
+      const zh = t('localeId') === 'zh';
+      const dateOf = (dt) => zh
+        ? (now.getFullYear() === dt.getFullYear() ? '' : dt.getFullYear() + '年') + two(dt.getMonth() + 1) + '月' + two(dt.getDate()) + '日'
+        : MONTHS_EN[dt.getMonth()] + ' ' + dt.getDate() + (now.getFullYear() === dt.getFullYear() ? '' : ', ' + dt.getFullYear());
+      const timeOf = (dt) => two(dt.getHours()) + ':' + two(dt.getMinutes()) + (dt.getSeconds() ? ':' + two(dt.getSeconds()) : '');
+      const sameDate = start.getFullYear() === end.getFullYear() && start.getMonth() === end.getMonth() && start.getDate() === end.getDate();
+      return dateOf(start) + ' ' + timeOf(start) + ' – ' + (sameDate ? '' : dateOf(end) + ' ') + timeOf(end);
+    };
+
+    // Main-piece size per days window (host contract: days=1 → 4 h pieces,
+    // days=7/30 → 24 h pieces), and the grid anchor a response implies:
+    // v2 hosts echo `sliceAnchor` directly; v1 hosts let it be derived
+    // from any response's own window bounds (sliceEnd + the windows
+    // between it and the anchor hour).
+    const PIECE_MS = { '1': 4 * 3600000, '7': 24 * 3600000, '30': 24 * 3600000 };
+    const sliceAnchorOf = (data, filters) => {
+      if (!data) return null;
+      if (data.sliceAnchor) return data.sliceAnchor;
+      if (!data.sliceEnd || !data.sliceIndex) return null;
+      const size = PIECE_MS[filters.days] || 24 * 3600000;
+      const ms = new Date(data.sliceEnd).getTime();
+      if (isNaN(ms)) return null;
+      return new Date(ms + (data.sliceIndex - 1) * size).toISOString();
     };
 
     // ------------------------------------------------------------------
@@ -768,6 +891,22 @@ window.__ModuleLoader__.load({
       const [view, setView] = useState(uiState.view);
       const [filters, setFilters] = useState(uiState.filters);
       const [page, setPage] = useState(uiState.page);
+      // Deep-dive slice index (null = top list). In slice mode `page` is
+      // the in-slice page; uiState.backPage holds the top-list page the
+      // back button returns to.
+      const [slice, setSlice] = useState(uiState.slice);
+      // Window refinement: sliceDepth 0..6 halves an over-limit window
+      // (slicePart 0-based, newest first; d0/p0 = the main window). The
+      // host echoes the effective values on every slice response.
+      const [sliceDepth, setSliceDepth] = useState(uiState.sliceDepth || 0);
+      const [slicePart, setSlicePart] = useState(uiState.slicePart || 0);
+      // Server hour anchor: captured from the first slice response (the
+      // host always echoes it), then re-sent on every later slice request
+      // so paging and window hops stay on ONE fixed grid. Cleared when
+      // leaving slice mode (a fresh browse re-pins) and by the explicit
+      // update button. A ref, not state: it exists for request params and
+      // cache keys; labels read the anchor straight off search.data.
+      const anchorRef = useRef(uiState.anchor || null);
       // Lazy init from the module-scope cache: a remount renders the
       // last-viewed page on its FIRST frame — no skeleton flash for the
       // one tick the effect would need. The key uses exactly the effect
@@ -776,11 +915,15 @@ window.__ModuleLoader__.load({
       // effect can never drift apart. A miss / stale entry stays null and
       // the effect fetches as before; forced refresh bypasses anyway.
       const [search, setSearch] = useState(() => {
-        const cached = readSearchCache(searchCacheKey(uiState.filters, uiState.page), Date.now());
+        const cached = readSearchCache(searchCacheKey(uiState.filters, uiState.page, uiState.slice, uiState.sliceDepth, uiState.slicePart, uiState.anchor), Date.now());
         if (cached) {
-          return { loading: false, error: null, data: cached.data, fetchedAt: cached.fetchedAt, fromCache: true };
+          return {
+            loading: false, error: null, data: cached.data,
+            fetchedAt: cached.fetchedAt, fromCache: true,
+            sel: selSnapshot(uiState.filters, uiState.page, uiState.slice, uiState.sliceDepth, uiState.slicePart),
+          };
         }
-        return { loading: false, error: null, data: null, fetchedAt: 0, fromCache: false };
+        return { loading: false, error: null, data: null, fetchedAt: 0, fromCache: false, sel: null };
       });
       const [favorites, setFavorites] = useState({ loading: false, error: null, items: [] });
       const [selected, setSelected] = useState(uiState.selected);
@@ -831,49 +974,106 @@ window.__ModuleLoader__.load({
         // Every (re)search starts the list from its top: paging, jumping
         // and refresh must never leave the viewport stranded mid-list.
         scrollTop();
-        const key = searchCacheKey(filters, page);
+        // Fence FIRST, before any early return: from this call on, no
+        // older in-flight response may commit. Bumping here (not after
+        // the cache path) is what keeps a slow fetch for a previous
+        // window/page from landing over a freshly shown cached result.
+        const runId = ++searchRunRef.current;
+        const key = searchCacheKey(filters, page, slice, sliceDepth, slicePart, anchorRef.current);
+        // Snapshot of the selection this call serves: attached to every
+        // committed payload so the render can tell "data for exactly
+        // these coordinates" from a previous selection's leftovers.
+        const sel = selSnapshot(filters, page, slice, sliceDepth, slicePart);
         if (!force) {
           const cached = readSearchCache(key, Date.now());
           if (cached) {
+            // A cached slice response pins its echoed anchor exactly like
+            // a fresh one, so the next paging request reuses the same
+            // grid instead of re-deriving a live-hour key. Null-anchor
+            // keys are always the current hour's, so this can only ever
+            // restore a same-hour anchor, never a stale one.
+            if (slice != null && cached.data && cached.data.sliceAnchor) {
+              anchorRef.current = cached.data.sliceAnchor;
+            }
             setSearch({
               loading: false, error: null,
               data: cached.data, fetchedAt: cached.fetchedAt, fromCache: true,
+              sel,
             });
             return;
           }
         }
-        const runId = ++searchRunRef.current;
         const params = new URLSearchParams();
         const keyword = filters.keyword.trim();
         if (keyword) params.set('q', keyword);
         params.set('days', filters.days);
         params.set('minStars', filters.minStars);
         if (filters.language) params.set('language', filters.language);
-        params.set('page', String(page));
+        if (slice != null) {
+          // Time-window request: `slice` picks the window, `slicePage` the
+          // page inside it — `page` stays a top-list-only parameter.
+          // Filters (sort/order included) keep applying. The pinned
+          // anchor and any refinement coordinates ride along; without
+          // them the wire shape stays v1-identical.
+          params.set('slice', String(slice));
+          params.set('slicePage', String(page));
+          if (anchorRef.current) params.set('sliceAnchor', anchorRef.current);
+          if (sliceDepth > 0 || slicePart > 0) {
+            params.set('sliceDepth', String(sliceDepth));
+            params.set('slicePart', String(slicePart));
+          }
+        } else {
+          params.set('page', String(page));
+        }
         params.set('sort', filters.sort);
         params.set('order', filters.order);
-        setSearch((prev) => ({ ...prev, loading: true, error: null, fromCache: false }));
+        // Request start clears the banner slot too (its own selection
+        // binding): while a retry for these coordinates is in flight the
+        // previous failure must not keep staring at the user.
+        setSearch((prev) => ({ ...prev, loading: true, error: null, errSel: null, fromCache: false }));
         apiFetch(API + '/search?' + params.toString()).then((res) => {
           if (searchRunRef.current !== runId) return;
           if (res.ok) {
             writeSearchCache(key, res.data);
+            // Pin the session grid: the host echoes the anchor hour it
+            // actually used, so every later slice request re-sends it.
+            // A fresh entry may have gone out anchor-less and cached
+            // under a live-hour key; file the response under its
+            // canonical pinned-anchor key as well, so a revisit of the
+            // same window reuses the cache instead of re-fetching.
+            if (slice != null && res.data && res.data.sliceAnchor) {
+              const pinned = res.data.sliceAnchor;
+              const pinnedKey = searchCacheKey(filters, page, slice, sliceDepth, slicePart, pinned);
+              if (pinnedKey !== key) writeSearchCache(pinnedKey, res.data);
+              anchorRef.current = pinned;
+            }
             setSearch({
               loading: false, error: null,
               data: res.data, fetchedAt: Date.now(), fromCache: false,
+              sel,
             });
           } else {
-            setSearch((prev) => ({ ...prev, loading: false, error: res.error }));
+            // Failure keeps the last payload (same coordinates) but binds
+            // the error to the selection it failed for: the banner shows
+            // only while that selection is still current, and the stale
+            // rows stay hidden by the render's freshness guard.
+            setSearch((prev) => ({ ...prev, loading: false, error: res.error, errSel: sel }));
           }
         });
-      }, [filters, page]);
+      }, [filters, page, slice, sliceDepth, slicePart]);
 
       useEffect(() => {
         if (view !== 'recent') return undefined;
+        // Fence at effect time too: between this state change and the
+        // debounced doSearch (or its cache-hit early return), a slower
+        // response from the previous window/page must not commit.
+        // doSearch bumps again inside itself; both are harmless.
+        searchRunRef.current++;
         // Fresh cached key → render on this very tick: remounts and hops
         // to an already-viewed page show instantly with no request and no
         // debounce delay. Uncached or stale keys keep the debounce so
         // rapid filter edits batch into one request.
-        if (readSearchCache(searchCacheKey(filters, page), Date.now())) {
+        if (readSearchCache(searchCacheKey(filters, page, slice, sliceDepth, slicePart, anchorRef.current), Date.now())) {
           doSearch();
           return undefined;
         }
@@ -893,7 +1093,13 @@ window.__ModuleLoader__.load({
         uiState.view = view;
         uiState.filters = filters;
         uiState.page = page;
+        uiState.slice = slice;
+        uiState.sliceDepth = sliceDepth;
+        uiState.slicePart = slicePart;
+        uiState.anchor = anchorRef.current;
         uiState.selected = selected;
+        // uiState.backPage is written only at the moment of entering the
+        // deep dive (enterSlice) — it must survive the write-through.
       });
 
       // Manual refresh: always a forced re-fetch (cache bypass + update).
@@ -1040,12 +1246,21 @@ window.__ModuleLoader__.load({
         });
       };
 
-      // ---- filter helpers
+      // ---- filter helpers. Filter edits no longer exit time browsing:
+      // the window grid stays where it is, and the in-window list restarts
+      // from page 1 (the top-list equivalent of "change filters → back to
+      // page 1"). The one exception is the window-size select itself:
+      // changing piece size invalidates the grid, so it re-enters the
+      // newest window (d0/p0/page 1).
       const setFilter = (key) => (event) => {
         const value = event.target.value;
         setFilters((prev) => ({ ...prev, [key]: value }));
-        // Any filter edit restarts the list from the first page.
         setPage(1);
+        if (key === 'days' && slice != null) {
+          setSliceDepth(0);
+          setSlicePart(0);
+          setSlice(1);
+        }
       };
 
       const onKeywordKeyDown = (event) => {
@@ -1076,10 +1291,121 @@ window.__ModuleLoader__.load({
 
       const relaxFilters = () => {
         setFilters((prev) => ({ ...prev, minStars: '10', days: '30' }));
+        // Days changes piece size → restart the newest window (mirrors
+        // the days select's own behavior).
+        setSliceDepth(0);
+        setSlicePart(0);
+        if (slice != null) setSlice(1);
+        setPage(1);
+      };
+
+      // ---- time-browse navigation. The top list is capped by GitHub's
+      // 1,000-per-query window (30 per page → page 33); browsing by time
+      // continues past it as hour-aligned rolling windows, newest first,
+      // each window paginated with the same filters and sort. Entering
+      // remembers the current top-list page (uiState.backPage) so «Back
+      // to top list» hops back to it from cache — no new request. Prev/
+      // next cross windows at their boundaries (landing on the
+      // neighbor's first page); a filter change while in time mode only
+      // restarts the current window's list.
+      const enterSlice = () => {
+        // No-op when time mode is already active — the segmented legs
+        // stay focusable and honest rather than disabling themselves.
+        if (slice != null) return;
+        uiState.backPage = (search.data && search.data.page) || page;
+        // Fresh entry pins a fresh grid: drop any old anchor so the
+        // first request is anchor-less and the response re-pins it.
+        anchorRef.current = null;
+        setSliceDepth(0);
+        setSlicePart(0);
+        setSlice(1);
+        setPage(1);
+      };
+
+      const backToTopList = () => {
+        // No-op on the top list (guards the segmented active leg too).
+        if (slice == null) return;
+        // Exit clears the anchor: returning later re-enters a fresh
+        // grid (stale pinned grids are the thing the update button
+        // exists to avoid).
+        anchorRef.current = null;
+        setSlice(null);
+        setPage(uiState.backPage || 1);
+      };
+
+      // «Update to latest»: re-pins the grid at the host's current hour,
+      // back on the newest window's first page. uiState.backPage is left
+      // untouched — the top-list page to return to does not change. When
+      // the state already sits at that target the state setters are
+      // no-ops and the effect never fires, so the re-pin fetch is forced
+      // here directly (searchNow's timer-cancel pattern); on any other
+      // path the state change drives the effect.
+      const updateAnchor = () => {
+        anchorRef.current = null;
+        const atTarget = slice === 1 && sliceDepth === 0 && slicePart === 0 && page === 1;
+        setSliceDepth(0);
+        setSlicePart(0);
+        setSlice(1);
+        setPage(1);
+        if (!atTarget) return;
+        if (searchTimerRef.current != null) {
+          clearTimeout(searchTimerRef.current);
+          searchTimerRef.current = null;
+        }
+        doSearch({ force: true });
+      };
+
+      // A window that still exceeds the 33-page cap splits into halves:
+      // part 0 (the newer half) / part 1 (the older half). The host
+      // echoes the effective depth/part and the actual sub-window bounds
+      // on every response, so labels stay honest at any depth.
+      const refineTo = (part) => {
+        setSliceDepth(sliceDepth + 1);
+        setSlicePart(slicePart * 2 + part);
+        setPage(1);
+      };
+
+      // Widening undoes exactly one refinement level: the parent of
+      // part P at depth D is floor(P/2) at depth D−1.
+      const widenRange = () => {
+        setSliceDepth(Math.max(sliceDepth - 1, 0));
+        setSlicePart(Math.floor(slicePart / 2));
         setPage(1);
       };
 
       const strictFilters = filters.minStars === '50' || filters.minStars === '100' || filters.days === '1' || filters.keyword.trim() !== '';
+
+      // Payload freshness (DEFECT-7): rows, status labels and the refine
+      // zone may only render when the committed data was fetched for
+      // EXACTLY the current selection. The debounce window before the
+      // loading flag, an in-flight request and a failed selection all
+      // fall through to the skeleton instead of flashing the previous
+      // coordinates' rows/labels. Errors carry their own snapshot (bound
+      // in doSearch): the banner shows only while the selection it failed
+      // for is still current. Controls (back, update-anchor, the mode
+      // legs) stay reachable on every path.
+      const dataFresh = !!search.data
+        && selMatches(search.sel, filters, page, slice, sliceDepth, slicePart);
+      const errorFresh = !!search.error
+        && selMatches(search.errSel, filters, page, slice, sliceDepth, slicePart);
+      const liveData = dataFresh ? search.data : null;
+
+      // Host capability probes, re-derived each render from the live
+      // response: `sliceHost` — can this Host serve time windows at all?
+      // A slice response proves it; a top-list response proves it only
+      // when the v2 marker `sliceable` is present (v1 hosts predate it);
+      // before any data arrives it stays null and the «Browse by time»
+      // leg waits disabled rather than promising what may not exist.
+      // `depthHost` — does this Host support the v2 refinement fields
+      // (presence of the echoed `sliceDepth` key)? `overLimit` — did the
+      // live response exceed the 33-page browse cap (the v2 `truncated`
+      // flag, or a raw total over 990 on hosts without the flag)?
+      // overLimit is selection-bound (it reads the fresh payload only), so
+      // it stays false through any pending window.
+      const sliceHost = slice != null ? true : (search.data ? search.data.sliceable === true : null);
+      const depthHost = !!search.data && 'sliceDepth' in search.data;
+      const overLimit = !!liveData
+        && (liveData.truncated === true || (liveData.total || 0) > 990);
 
       const switchView = (next) => {
         setView(next);
@@ -1090,9 +1416,22 @@ window.__ModuleLoader__.load({
       let listContent = null;
 
       if (view === 'recent') {
-        if (search.error) {
+        // Shared list-position derivations (top list AND deep dive):
+        // slice responses carry no `page` field, so the page state stands
+        // in for them; `lastPage` is the in-slice last page while slicing
+        // (which also clamps the jump box in slice mode). Declared once
+        // here — the pager, the deep-dive entry and the status bar all
+        // read the same numbers.
+        const dataPage = (search.data && search.data.page) || page;
+        const dataLast = Math.max((search.data && search.data.lastPage) || 0, dataPage, 1);
+        const inSlice = slice != null;
+        const sliceCount = (liveData && liveData.sliceCount) || 0;
+        if (errorFresh) {
           listContent = h(ErrorBanner, { t, error: search.error, onRetry: searchNow });
-        } else if (!search.data) {
+        } else if (!dataFresh) {
+          // Pending (debounce before the loading flag, in-flight request)
+          // or a selection whose payload never landed: skeleton, never
+          // the previous coordinates' rows.
           listContent = h(SkeletonRows, null);
         } else if (search.data.items && search.data.items.length > 0) {
           const rows = search.data.items.map((repo) => h(RepoRow, {
@@ -1105,9 +1444,46 @@ window.__ModuleLoader__.load({
             onOpen: setSelected,
             onToggleFav: toggleFavorite,
           }));
-          const dataPage = search.data.page || page;
-          const dataLast = Math.max(search.data.lastPage || 0, dataPage);
           const total = search.data.total || 0;
+          // The deep-dive entry only appears where GitHub's window cap was
+          // actually reached (lastPage pinned at 33) — a short list has
+          // nothing hidden beyond its last page.
+          const diveAvailable = !inSlice && !!search.data.sliceable && sliceCount > 0
+            && dataPage >= dataLast && dataLast >= 33;
+          // Prev/next walk the active list; at a window boundary they
+          // cross into the neighbor window, landing on its first page
+          // (depth/part reset — neighbors are full main windows).
+          const goPrev = () => {
+            if (dataPage > 1) {
+              scrollTop();
+              setPage(dataPage - 1);
+              return;
+            }
+            if (inSlice && slice > 1) {
+              scrollTop();
+              setSliceDepth(0);
+              setSlicePart(0);
+              setSlice(slice - 1);
+              setPage(1);
+            }
+          };
+          const goNext = () => {
+            if (dataPage < dataLast) {
+              scrollTop();
+              setPage(dataPage + 1);
+              return;
+            }
+            if (inSlice && sliceCount > 0 && slice < sliceCount) {
+              scrollTop();
+              setSliceDepth(0);
+              setSlicePart(0);
+              setSlice(slice + 1);
+              setPage(1);
+            }
+          };
+          const prevDisabled = search.loading || (dataPage <= 1 && !(inSlice && slice > 1));
+          const nextDisabled = search.loading
+            || (dataPage >= dataLast && !(inSlice && sliceCount > 0 && slice < sliceCount));
           listContent = h('div', { className: 'ghr-list-inner' },
             h('ul', { className: 'ghr-cards', 'aria-label': t('resultsLabel') },
               rows.map((row) => h('li', { key: row.key }, row))),
@@ -1118,17 +1494,29 @@ window.__ModuleLoader__.load({
               h('button', {
                 type: 'button',
                 className: 'ghr-btn ghr-btn-small',
-                disabled: search.loading || dataPage <= 1,
-                onClick: () => { scrollTop(); setPage(dataPage - 1); },
+                disabled: prevDisabled,
+                onClick: goPrev,
               }, t('prevPage')),
               h('span', { className: 'ghr-pager-label' },
                 t('pageLabel', { page: dataPage, lastPage: dataLast })),
-              h('button', {
-                type: 'button',
-                className: 'ghr-btn ghr-btn-small',
-                disabled: search.loading || dataPage >= dataLast,
-                onClick: () => { scrollTop(); setPage(dataPage + 1); },
-              }, t('nextPage')),
+              // At the top-list boundary the next button becomes an
+              // explicit deep-dive entry (host reports sliceable + count);
+              // a small hint line beside it explains the mode switch.
+              diveAvailable
+                ? h('button', {
+                    type: 'button',
+                    className: 'ghr-btn ghr-btn-small ghr-dive-entry',
+                    onClick: enterSlice,
+                  }, t('deepDive'))
+                : h('button', {
+                    type: 'button',
+                    className: 'ghr-btn ghr-btn-small',
+                    disabled: nextDisabled,
+                    onClick: goNext,
+                  }, t('nextPage')),
+              diveAvailable
+                ? h('span', { className: 'ghr-dive-hint', role: 'note' }, t('deepDiveHint'))
+                : null,
               // Jump-to-page box: Enter submits; out-of-range snaps to the
               // nearest legal page; identical paging semantics (cache
               // first, list back to top). Wrapping <label> groups the
@@ -1166,6 +1554,128 @@ window.__ModuleLoader__.load({
               ? h('button', { type: 'button', className: 'ghr-btn', onClick: relaxFilters }, t('relaxFilters'))
               : null,
           );
+        }
+        // Time-browse status bar — shown above EVERY recent-view branch
+        // (data, skeleton, error, empty). Hoisted as a fragment sibling
+        // so it lands as a direct child of the scrolling list column:
+        // the window context, the back action and the refine zone stay
+        // reachable mid-scroll. Status text renders from the live
+        // response (its echoed bounds/depth are authoritative) and falls
+        // back to a loading note before the first slice response.
+        if (inSlice) {
+          // Window-selector labels derive from the pinned anchor and the
+          // piece size — the same arithmetic the Host uses — so each
+          // <option> names the window it actually selects. The anchor
+          // prefers the session-pinned value; otherwise it derives from
+          // the live response (v2 hosts echo `sliceAnchor`; v1 slice
+          // responses imply it as sliceEnd + the windows above them).
+          // Before the first slice response lands the grid is unknown,
+          // the select stays hidden, and the status line identifies the
+          // window instead.
+          const anchor = anchorRef.current
+            || (liveData ? sliceAnchorOf(liveData, filters) : null)
+            || null;
+          const anchorMs = anchor ? new Date(anchor).getTime() : NaN;
+          const size = PIECE_MS[filters.days] || 24 * 3600000;
+          const windowOptions = sliceCount > 0 && !isNaN(anchorMs)
+            ? Array.from({ length: sliceCount }, (unused, idx) => {
+                const endMs = anchorMs - idx * size;
+                const startMs = endMs - size;
+                return {
+                  value: String(idx + 1),
+                  label: t('sliceOption', {
+                    index: idx + 1,
+                    range: fmtLocalRange(t, new Date(startMs).toISOString(), new Date(endMs).toISOString(), nowMs),
+                  }),
+                };
+              })
+            : null;
+          // Echoed refinement coordinates: every v2 slice response echoes
+          // the effective depth/part (defaults included), so these stay
+          // authoritative even if a request omitted the params. Read from
+          // the fresh payload only — through a pending window the echo
+          // is the previous coordinates', so the refine zone hides.
+          const depthEcho = depthHost && liveData ? liveData.sliceDepth : 0;
+          const partEcho = depthHost && liveData ? liveData.slicePart : 0;
+          const canRefine = depthHost && overLimit && depthEcho < 6;
+          const statusText = liveData && liveData.sliceStart
+            ? (depthEcho > 0
+                ? t('sliceStatusDeep', {
+                    index: slice,
+                    count: sliceCount,
+                    date: fmtLocalRange(t, liveData.sliceStart, liveData.sliceEnd, nowMs),
+                    part: partEcho + 1,
+                    parts: Math.pow(2, depthEcho),
+                    page: dataPage,
+                    lastPage: dataLast,
+                  })
+                : t('sliceStatus', {
+                    index: slice,
+                    count: sliceCount,
+                    date: fmtLocalRange(t, liveData.sliceStart, liveData.sliceEnd, nowMs),
+                    page: dataPage,
+                    lastPage: dataLast,
+                  }))
+            : t('sliceLoading');
+          listContent = h(React.Fragment, null,
+            h('div', { className: 'ghr-slice-bar' },
+              h('button', {
+                type: 'button',
+                className: 'ghr-btn ghr-btn-small',
+                onClick: backToTopList,
+              }, t('backToTopList')),
+              windowOptions
+                ? h('label', { className: 'ghr-slice-pick' },
+                    h('span', { className: 'ghr-slice-pick-label' }, t('slicePickLabel')),
+                    h('select', {
+                      className: 'ghr-select ghr-select-compact',
+                      value: String(slice),
+                      disabled: search.loading,
+                      onChange: (event) => {
+                        const target = parseInt(event.target.value, 10);
+                        if (!Number.isFinite(target)) return;
+                        scrollTop();
+                        // Picking a window always lands on its main
+                        // (unrefined) first page; the anchor stays
+                        // pinned — hopping windows is not a re-pin.
+                        setSliceDepth(0);
+                        setSlicePart(0);
+                        setSlice(target);
+                        setPage(1);
+                      },
+                    },
+                      windowOptions.map((option) =>
+                        h('option', { key: option.value, value: option.value }, option.label))))
+                : null,
+              h('span', { className: 'ghr-slice-status' }, statusText),
+              // One-click re-pin: drops the stale anchor, re-enters the
+              // newest window. The remembered top-list page is kept.
+              h('button', {
+                type: 'button',
+                className: 'ghr-btn ghr-btn-small',
+                onClick: updateAnchor,
+              }, t('updateAnchor'))),
+            // Over-limit refinement zone (v2 hosts only): the window
+            // still exceeds the 33-page cap, so offer half-window
+            // drilldown; the deepest level gives up and points at the
+            // filters instead. Widen-back stays available at any depth.
+            canRefine || (depthHost && overLimit && depthEcho >= 6) || depthEcho > 0
+              ? h('div', { className: 'ghr-slice-refine', role: 'group', 'aria-label': t('slicePickLabel') },
+                  canRefine ? h('p', { className: 'ghr-slice-note', role: 'note' }, t('overLimit')) : null,
+                  !canRefine && overLimit && depthEcho >= 6
+                    ? h('p', { className: 'ghr-slice-note', role: 'note' }, t('maxDepth'))
+                    : null,
+                  canRefine
+                    ? h('button', { type: 'button', className: 'ghr-btn ghr-btn-small', onClick: () => refineTo(0) }, t('newerHalf'))
+                    : null,
+                  canRefine
+                    ? h('button', { type: 'button', className: 'ghr-btn ghr-btn-small', onClick: () => refineTo(1) }, t('olderHalf'))
+                    : null,
+                  depthEcho > 0
+                    ? h('button', { type: 'button', className: 'ghr-btn ghr-btn-small', onClick: widenRange }, t('backToLevel'))
+                    : null)
+              : null,
+            listContent);
         }
       } else {
         if (favorites.error) {
@@ -1350,6 +1860,32 @@ window.__ModuleLoader__.load({
           h('span', { className: 'ghr-field-label' }, '\u00a0'),
           h('button', { type: 'button', className: 'ghr-btn', onClick: () => { searchNow(); loadFavorites(); } },
             '⟳ ', t('refresh'))),
+        // Browse-mode group: the hot top list (GitHub's default window)
+        // vs browsing by time (hour-aligned rolling windows, newest
+        // first). Both legs stay visible in both modes, so switching is
+        // always one click; the active leg carries aria-pressed like the
+        // view tabs. The by-time leg is inert until the live response
+        // proves the Host can serve slices (`sliceable`), and a v1 Host
+        // gets a friendly note instead of a dead button.
+        h('div', { className: 'ghr-field' },
+          h('span', { className: 'ghr-field-label' }, t('browseModeLabel')),
+          h('div', { className: 'ghr-mode-group', role: 'group', 'aria-label': t('browseModeLabel') },
+            h('button', {
+              type: 'button',
+              className: 'ghr-btn ghr-mode',
+              'aria-pressed': slice == null ? 'true' : 'false',
+              onClick: backToTopList,
+            }, t('modeTop')),
+            h('button', {
+              type: 'button',
+              className: 'ghr-btn ghr-mode',
+              'aria-pressed': slice != null ? 'true' : 'false',
+              disabled: sliceHost !== true,
+              onClick: enterSlice,
+            }, t('modeByTime'))),
+          sliceHost === false && slice == null
+            ? h('p', { className: 'ghr-mode-note', role: 'note' }, t('byTimeUnsupported'))
+            : null),
       );
 
       return h('section', { className: 'ghr-page' },
@@ -1504,6 +2040,31 @@ window.__ModuleLoader__.load({
 .ghr-jump-input { box-sizing: border-box; width: 64px; height: 28px; padding: 0 8px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm, 8px); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-family: inherit; font-size: 12px; line-height: 18px; }
 .ghr-jump-input:disabled { color: var(--dsw-alias-label-tertiary); }
 .ghr-pager-cached { color: var(--dsw-alias-label-caption); }
+/* Deep-dive status bar: sticky at the top of the scrolling list column,
+   opaque layer-1 background so rows pass cleanly beneath it. */
+.ghr-slice-bar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 8px; margin-bottom: 4px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.ghr-slice-status { min-width: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+/* Time-window selector inside the status bar: label + compact select. */
+.ghr-slice-pick { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ghr-slice-pick-label { color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
+.ghr-select-compact { height: 24px; padding: 0 22px 0 8px; font-size: 12px; max-width: 100%; }
+/* Over-limit refinement zone under the status bar: half-window drilldown
+   buttons plus their notes. */
+.ghr-slice-refine { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 0 8px 8px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.ghr-slice-note { margin: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+/* Browse-mode group in the toolbar: two-button segmented control; the
+   active leg reads as pressed (same state treatment as the translate
+   toggle). A v1 Host shows a small caption under the group instead of
+   a dead by-time button. */
+.ghr-mode-group { display: inline-flex; gap: 0; }
+.ghr-mode-group .ghr-mode { border-radius: 0; }
+.ghr-mode-group .ghr-mode:first-child { border-top-left-radius: var(--dsw-radius-xs, 6px); border-bottom-left-radius: var(--dsw-radius-xs, 6px); }
+.ghr-mode-group .ghr-mode:last-child { border-top-right-radius: var(--dsw-radius-xs, 6px); border-bottom-right-radius: var(--dsw-radius-xs, 6px); }
+.ghr-mode[aria-pressed='true'] { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
+.ghr-mode-note { margin: 4px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-caption); }
+/* Deep-dive entry in the pager, plus its explanation hint line. */
+.ghr-dive-entry { color: var(--dsw-alias-state-business-primary); }
+.ghr-dive-hint { flex-basis: 100%; color: var(--dsw-alias-label-caption); }
 .ghr-detail { min-width: 0; min-height: 0; overflow-y: auto; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 16px); background: var(--dsw-alias-bg-layer-1); padding: 16px; display: flex; flex-direction: column; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
 .ghr-detail-placeholder { padding: 24px 8px; text-align: center; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
 .ghr-detail-placeholder p { margin: 0; }

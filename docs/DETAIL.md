@@ -33,6 +33,44 @@ matches, the panel offers a one-click **Relax filters** action. When GitHub
 reports the
 total as incomplete, a notice says so.
 
+## Browsing past page 33 (by time)
+
+GitHub only ever exposes the first 1,000 results of a query — with 30
+repositories per page the hot top list stops at page 33. Two entries
+continue from there into a **browse by time** mode with the same
+filters and sort: the «Deep dive by day» button that replaces the Next
+button at the top list's page 33, or the **Hot top list / Browse by
+time** mode switch next to the filters. On an older host that does not
+implement time windows the by-time option shows an explanatory note
+instead of leading anywhere.
+
+Time mode splits the whole range into rolling, hour-aligned windows,
+newest first — 4-hour windows for the 1-day range, 24-hour windows for
+7/30 days. A window picker labels every window with its exact local
+time range (for example `12月8日 04:00 – 08:00` or `Dec 8, 04:00 –
+08:00`); picking one jumps straight to it without pre-fetching the
+others, and Previous / Next walk pages inside a window and cross into
+the neighboring window at the boundaries. «Back to top list» returns to
+the exact top-list page you left, served from cache without a new
+request. Changing any filter stays inside time mode and restarts the
+current window's list from its first page; changing the time-range
+select (1/7/30) re-enters the newest window instead, since the window
+grid itself changes size.
+
+All windows are aligned to one server-side hour anchor captured from
+the first response, so paging and window hops never shift the grid
+under you; the «Update to latest window» button re-pins the grid at the
+current hour. Anchors stay valid for 48 hours on the host side — if a
+pinned session outlives that, the error banner's one-click update
+re-enters the current hour.
+
+A window that still holds more results than the 33-page cap (the host
+flags it in the response) can be split: **Newer half / Older half**
+drill one level down (up to six levels, each split halving the span),
+and «Wider range» climbs back one level. Split windows label themselves
+with their sub-range and part number. At the deepest level the panel
+suggests tightening the language / star / keyword filters instead.
+
 ## README translation
 
 The README section has a 中文/原文 toggle. Turning it on machine-translates
@@ -96,6 +134,29 @@ The plugin also exposes the same operations to the agent:
 视图、筛选、关键词、页码与选中仓库会立即恢复，已看过的页在挂载首帧即由缓存直接
 渲染；仅 README 翻译开关会重置回原文。若筛选过严导致没有结果，面板提供一键“放宽筛选”。
 GitHub 提示结果数不完整时会显示相应说明。
+
+## 翻过第 33 页（按时间浏览）
+
+GitHub 对每个查询只暴露前 1000 条结果——每页 30 条时，热门总榜在第 33 页封顶。两处
+入口可从那里进入 **按时间浏览** 模式（沿用当前筛选与排序）：总榜第 33 页处取代“下一页”
+的「逐日深挖 »」按钮，或筛选栏旁 **热门总榜 / 按时间浏览** 的方式切换。较旧、未实现
+时间窗口的 Host 上，按时间入口会显示一段说明而非可用按钮。
+
+时间模式把整个时间范围切分为滚动的小时对齐窗口，最新优先——1 天范围用 4 小时窗，
+7/30 天用 24 小时窗。窗口选择器为每个窗口标注确切的本地时间区间（例如
+`12月8日 04:00 – 08:00`）；选择任意窗口直达该窗口，不预取其他窗口。“上一页 / 下一页”
+在窗口内翻页，走到边界自动跨入相邻窗口。「« 返回总榜」回到离开总榜时的那一页，直接
+命中缓存、不重新请求。更改任一筛选仍停留在时间模式并把当前窗口重置到第 1 页；更改
+时间范围（1/7/30 天）则重新进入最新窗口，因为窗口网格本身变了尺寸。
+
+所有窗口对齐到首个响应返回的服务端小时锚，翻页与跨窗口都不会让网格漂移；
+「更新到最新时段」一键把锚重设到当前小时。锚在 Host 侧 48 小时内有效——若会话
+超过该时限，错误横幅旁的一键更新即可回到当前小时。
+
+结果数仍超出 33 页上限的窗口（Host 在响应中标记）可以继续二分：「较新一半 / 较旧
+一半」下钻一层（最多六层，每层把时间跨度折半），「« 返回上一级范围」回退一层。子窗口
+会标注自己的时间区间与段号。到最深层仍超限时，面板建议改用语言 / 星标 / 关键词筛选
+收紧条件。
 
 ## README 翻译
 
